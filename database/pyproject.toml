@@ -7,7 +7,10 @@ authors = [
     { name = "phillips-a", email = "phillipsalaina14@gmail.com" }
 ]
 requires-python = ">=3.14"
-dependencies = []
+dependencies = [
+    "psycopg[binary]>=3.3.9",
+    "python-dotenv>=1.2.4",
+]
 
 [project.scripts]
 database = "database:main"
