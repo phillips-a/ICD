@@ -1,3 +1,6 @@
+"""
+Testing to make sure the database is connected and running
+"""
 import os
 import psycopg
 from dotenv import load_dotenv
