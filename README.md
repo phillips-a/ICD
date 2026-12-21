@@ -40,7 +40,6 @@ Viewing the Database:
 NOTES
 Login Information: Looking forward, the goal would be to host this server and use an API to actually have separate logins
 Future Plans: Host the database on a public server (such as Azure) and create/use an API to upload the working ICD and any other databases.
-(soft launching Azure DevOps)
 
 
 

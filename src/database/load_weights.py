@@ -1,4 +1,4 @@
-"""Load the 'Weights Budget' sheet of the Vertigo ICD workbook into PostgreSQL.
+"""Load the 'Weights Budget' sheet into SQL
 
 Usage (from the uv project folder, next to .env):
     uv run python src\\database\\load_weights.py "Vertigo ICD.xlsx"
@@ -7,25 +7,28 @@ Usage (from the uv project folder, next to .env):
 Requires: uv add openpyxl
 Re-running replaces the table contents with the sheet's current values.
 """
-import os
-import sys
-
-import openpyxl
+import os, sys
+try: import openpyxl
+except ImportError: sys.exit("ERROR: openpyxl is not installed. Run:  uv add openpyxl")
 
 SHEET = "Weights Budget"
 FIRST_ROW = 3                      # row 1-2 are headers
 STOP_AT = "Dry Mass"               # summary rows below this are derived, so skipped
-# Parents whose mass already INCLUDES their '>' sub-items (the sheet's Dry Mass
-# total skips those sub-items). Other '>' rows are added to the total separately.
-ROLLUP_PARENTS = {"Aft Bay"}
+TOL = 0.005
+NEAR = 0.05
 
+COLS = ("length", "top plane distance", "mass", "margin")
+ENV = {"host": "PGHOST", "port": "PGPORT", "dbname": "PGDATABASE", "user": "PGUSER", "password": "PGPASSWORD"}
+
+
+#SEE CONFLUENCE FOR OTHER FORMATTING DETAILS **not addressed here**
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS weight_budget (
-    position               integer PRIMARY KEY,   -- row order down the rocket
-    name                   text NOT NULL,
-    is_sub_item            boolean NOT NULL,      -- had a '>' in the sheet
+    position               integer PRIMARY KEY,    -- row order down the rocket
+    name                   text    NOT NULL,
+    is_sub_item            boolean NOT NULL,       -- had a '>' in the sheet
     rolls_up_into          integer REFERENCES weight_budget(position),
-                                                  -- set if parent's mass already includes this row
+                                                   -- set if the parent's mass already includes this row
     length_in              numeric(7,2),
     top_plane_distance_in  numeric(7,2),
     mass_lb                numeric(8,3),
@@ -41,60 +44,118 @@ FROM weight_budget
 WHERE rolls_up_into IS NULL;
 """
 
-
-def num(v):
-    """Numbers stay numbers; '-', blanks and text become None."""
-    return float(v) if isinstance(v, (int, float)) else None
+def fail(msg): sys.exit(f"ERROR: {msg}")
 
 
-def parse(path):
-    # data_only=True reads Excel's saved formula results (e.g. Top Plane Distance).
-    ws = openpyxl.load_workbook(path, data_only=True)[SHEET]
-    rows, parent = [], None            # parent = (position, name) of last top-level row
-    for pos, row in enumerate(ws.iter_rows(min_row=FIRST_ROW, max_col=5, values_only=True), 1):
-        raw = row[0]
-        if not isinstance(raw, str) or raw.strip().startswith(STOP_AT):
-            break
-        name = raw.strip()
-        is_sub = name.startswith(">")
-        name = name.lstrip("> ").strip()
-        rolls_up = parent[0] if is_sub and parent and parent[1] in ROLLUP_PARENTS else None
-        if not is_sub:
-            parent = (pos, name)
-        rows.append((pos, name, is_sub, rolls_up, num(row[1]), num(row[2]), num(row[3]), num(row[4])))
-    return rows
+def num(v):  # numbers stay numbers; '-', blanks and text become None
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+# Open the workbook twice and return the 'Weights Budget' sheet from each copy:
+#   data_only=True  -> cells hold the results Excel last saved for each formula (105.55)
+#   data_only=False -> cells hold the formulas themselves ("=SUM(D3:D8)")
+# Comparing the two lets the parser spot a formula whose saved result is empty.
+# Stops with a plain-English error if the file or the sheet can't be found.
+def open_sheets(path):  # values sheet (saved formula results) + formulas sheet
+    try: vals, forms = (openpyxl.load_workbook(path, data_only=d) for d in (True, False))
+    except FileNotFoundError: fail(f"file not found: {path}  (check the name, quotes around names with spaces, and the folder)")
+    except Exception as e: fail(f"can't read '{path}' as an Excel .xlsx workbook ({type(e).__name__}: {e}). Is it a real .xlsx file?")
+    if SHEET not in vals.sheetnames: fail(f"no sheet named '{SHEET}'. Sheets found: {', '.join(vals.sheetnames)}")
+    
+    return vals[SHEET], forms[SHEET]
+
+# No plain text or negative numbers are allowed in data columns 
+def cell_problem(n, name, col, v):  # one cell's problem as text, or None if fine
+    if isinstance(v, str) and v.strip() not in ("", "-"): return f"row {n} ({name}): {col} is text '{v}' (expected a number, '-' or blank)"
+    if isinstance(v, (int, float)) and v < 0: return f"row {n} ({name}): {col} is negative ({v})"
+
+# Groups sub-items ('>") under the parent row above them
+# Returns groups
+def mark_rollups(rows):  # rows are [pos, name, is_sub, rolls_up_into, length, top, mass, margin]
+    groups, parent = {}, None
+    for r in rows:
+        if not r[2]: parent = r
+        elif parent: groups.setdefault(parent[0], (parent, []))[1].append(r)
+
+    for p, kids in groups.values():
+        total = sum(k[6] or 0 for k in kids)
+        if p[6] is not None and total and abs(p[6] - total) < TOL:
+            for k in kids: k[3] = p[0]
+
+    return groups
+
+# Confirm the roll-up groupings made by mark_rollups. Returns (errors, warnings).
+# Warnings (load continues): a parent with '>' rows but no mass of its own; a rolled-up parent whose
+#   margin isn't the sum of its '>' rows' margins; a parent whose mass is within 5% of, but not equal to,
+#   its '>' rows total (typo proofing).
+# Errors (load stops): the dry mass computed from the roll-ups (mass, and mass + margin) doesn't match
+#   the sheet's own 'Dry Mass' row. Rows inside a parent are skipped when computing it.
+# '>' rows are NOT required to add up to their parent; if they don't, they are considered as separate additions.
+def check_rollups(rows, groups, totals):  # -> (errors, warnings)
+
+    errs, warns = [], []
+
+    for p, kids in groups.values():
+        total, kmargin, rolled = sum(k[6] or 0 for k in kids), sum(k[7] or 0 for k in kids), kids[0][3] is not None
+        if p[6] is None: warns.append(f"'{p[1]}' has '>' rows but no mass of its own, so they are counted as separate additions")
+        elif rolled and abs((p[7] or 0) - kmargin) > TOL: warns.append(f"'{p[1]}' rolls up its '>' rows by mass, but its margin ({p[7]}) is not their margin total ({round(kmargin, 3)})")
+        elif not rolled and total and abs(p[6] - total) <= NEAR * p[6]: warns.append(f"'{p[1]}' mass ({p[6]}) is close to, but not equal to, its '>' rows total ({round(total, 3)}) - typo? They are counted as separate additions")
+
+    if totals and None not in totals:
+        mass, margin = (sum(r[i] or 0 for r in rows if r[3] is None) for i in (6, 7))
+        for label, got, want in (("mass", mass, totals[0]), ("mass + margin", mass + margin, totals[1])):
+            if abs(got - want) > 0.01: errs.append(f"computed dry {label} is {round(got, 3)} but the sheet's '{STOP_AT}' row says {round(want, 3)}: the roll-up detection disagrees with the sheet (check which '>' rows are inside their parent)")
+    else: warns.append(f"couldn't read numbers from the '{STOP_AT}' row, so the roll-ups were not cross-checked")
+    
+    return errs, warns
+
+
+def parse(ws, wf):  # -> (rows, groups, errors, warnings)
+    rows, errs, warns, totals, parent, seen, stale = [], [], [], None, None, set(), []
+    for n, r in enumerate(ws.iter_rows(min_row=FIRST_ROW, max_col=5, values_only=True), FIRST_ROW):
+        if all(v is None for v in r): warns.append(f"row {n} is blank (skipped)"); continue
+        if not isinstance(r[0], str): errs.append(f"row {n}: column A should be a name (text), found {r[0]!r}"); continue
+        label = r[0].strip()
+        if label.startswith(STOP_AT): totals = (num(r[3]), num(r[4])); break
+        name, sub = label.lstrip("> ").strip(), label.startswith(">")
+        if label.startswith(">>"): warns.append(f"row {n} ('{name}'): '>>' is treated as a single '>' level")
+        if sub and parent is None: errs.append(f"row {n} ('{name}'): '>' row with no section above it")
+        if name in seen: warns.append(f"row {n}: duplicate name '{name}'")
+        seen.add(name)
+        errs += [p for i, c in enumerate(COLS) if (p := cell_problem(n, name, c, r[i + 1]))]
+        stale += [f"row {n} {c}" for i, c in enumerate(COLS) if r[i + 1] is None and str(wf.cell(n, i + 2).value).startswith("=")]
+        rows.append([len(rows) + 1, name, sub, None, *map(num, r[1:5])])
+        parent = parent if sub else rows[-1]
+    else: return [], {}, [f"no row starting with '{STOP_AT}' was found, so the sheet doesn't look like the expected layout"], []
+    if stale: errs.append(f"{len(stale)} formula cells have no saved result ({', '.join(stale[:3])}{'...' if len(stale) > 3 else ''}): open the workbook in Excel, save it, and run again")
+    if not rows: errs.append("no data rows were found under the headers")
+    groups = mark_rollups(rows)
+    if not errs: e, w = check_rollups(rows, groups, totals); errs, warns = errs + e, warns + w
+    return [tuple(r) for r in rows], groups, errs, warns
+
+
+def load(rows):
+    import psycopg
+    from dotenv import load_dotenv
+    load_dotenv()
+    if missing := [v for v in ENV.values() if v not in os.environ]: fail(f"missing from .env: {', '.join(missing)}")
+    try:
+        with psycopg.connect(**{k: os.environ[v] for k, v in ENV.items()}) as conn, conn.cursor() as cur:
+            cur.execute(SCHEMA); cur.execute("DELETE FROM weight_budget")
+            cur.executemany("INSERT INTO weight_budget VALUES (%s,%s,%s,%s,%s,%s,%s,%s)", rows)
+            print("dry_mass_summary:", cur.execute("SELECT * FROM dry_mass_summary").fetchone())
+    except psycopg.OperationalError as e: fail(f"can't connect to PostgreSQL - is the server running, and are the .env values right? Nothing was saved.\n{str(e).strip()}")
+    except psycopg.Error as e: fail(f"database error, nothing was saved: {str(e).strip()}")
 
 
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    if not args:
-        sys.exit(__doc__)
-    rows = parse(args[0])
-    print(f"Parsed {len(rows)} rows")
-    for r in rows:
-        print(r)
-    if "--dry-run" in sys.argv:
-        return
-
-    import psycopg
-    from dotenv import load_dotenv
-
-    load_dotenv()
-    with psycopg.connect(
-        host=os.environ["PGHOST"],
-        port=os.environ["PGPORT"],
-        dbname=os.environ["PGDATABASE"],
-        user=os.environ["PGUSER"],
-        password=os.environ["PGPASSWORD"],
-    ) as conn:                          # commits on success, rolls back on error
-        with conn.cursor() as cur:
-            cur.execute(SCHEMA)
-            cur.execute("DELETE FROM weight_budget")
-            cur.executemany(
-                "INSERT INTO weight_budget VALUES (%s,%s,%s,%s,%s,%s,%s,%s)", rows)
-            cur.execute("SELECT * FROM dry_mass_summary")
-            print("dry_mass_summary:", cur.fetchone())
-    print("Loaded into PostgreSQL.")
+    if not args: sys.exit(__doc__)
+    rows, groups, errs, warns = parse(*open_sheets(args[0]))
+    print(f"Parsed {len(rows)} rows"); [print(r) for r in rows]
+    for p, kids in ([] if errs else groups.values()): print(f"{'ROLLS UP ' if kids[0][3] else 'separate  '}{p[1]}: {', '.join(k[1] for k in kids)}")
+    [print("WARNING:", w) for w in warns]
+    if errs: sys.exit("\n".join(f"ERROR: {e}" for e in errs) + "\nNothing was loaded. Fix the workbook and run again.")
+    if "--dry-run" not in sys.argv: load(rows); print("Loaded into PostgreSQL.")
 
 
 if __name__ == "__main__":
