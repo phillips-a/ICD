@@ -37,6 +37,9 @@ Viewing the Database:
   For right now (11/19/2026) the only way to do this is through the extension. Following the file tree...
   Database Name -> Databases -> vertigo_icd -> Schemas -> public -> Tables -> weight_budget. From here right click and "Select top 1000" This also starts the query if you want to see, pull, or change any data.
 
+Viewing any summary of data: 
+  Database Name -> Databases -> vertigo_icd -> Schemas -> public -> views -> (); Right click to open the query
+
 NOTES
 Login Information: Looking forward, the goal would be to host this server and use an API to actually have separate logins
 Future Plans: Host the database on a public server (such as Azure) and create/use an API to upload the working ICD and any other databases.

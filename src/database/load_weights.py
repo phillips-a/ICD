@@ -4,7 +4,7 @@ Usage (from the uv project folder, next to .env):
     uv run python src\\database\\load_weights.py "Vertigo ICD.xlsx"
     uv run python src\\database\\load_weights.py "Vertigo ICD.xlsx" --dry-run
 
-Requires: uv add openpyxl
+Requires openpyxl **must install** 
 Re-running replaces the table contents with the sheet's current values.
 """
 import os, sys
@@ -21,12 +21,11 @@ COLS = ("length", "top plane distance", "mass", "margin")
 ENV = {"host": "PGHOST", "port": "PGPORT", "dbname": "PGDATABASE", "user": "PGUSER", "password": "PGPASSWORD"}
 
 
-#SEE CONFLUENCE FOR OTHER FORMATTING DETAILS **not addressed here**
+#SEE CONFLUENCE FOR OTHER FORMATTING DETAILS ** that are not addressed here**
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS weight_budget (
     position               integer PRIMARY KEY,    -- row order down the rocket
     name                   text    NOT NULL,
-    is_sub_item            boolean NOT NULL,       -- had a '>' in the sheet
     rolls_up_into          integer REFERENCES weight_budget(position),
                                                    -- set if the parent's mass already includes this row
     length_in              numeric(7,2),
@@ -35,6 +34,8 @@ CREATE TABLE IF NOT EXISTS weight_budget (
     margin_lb              numeric(8,3)
 );
 
+ALTER TABLE weight_budget DROP COLUMN IF EXISTS is_sub_item;
+
 -- Dry mass totals; skips rows already counted inside their parent.
 CREATE OR REPLACE VIEW dry_mass_summary AS
 SELECT SUM(mass_lb)                  AS dry_mass_lb,
@@ -42,12 +43,18 @@ SELECT SUM(mass_lb)                  AS dry_mass_lb,
        SUM(mass_lb) + SUM(margin_lb) AS dry_mass_with_margin_lb
 FROM weight_budget
 WHERE rolls_up_into IS NULL;
+
+-- Overall length: the lowest edge of any section.
+CREATE OR REPLACE VIEW length_summary AS
+SELECT MAX(top_plane_distance_in + length_in)                   AS length_in,
+       ROUND(MAX(top_plane_distance_in + length_in) / 12.0, 2) AS length_ft
+FROM weight_budget;
 """
 
 def fail(msg): sys.exit(f"ERROR: {msg}")
 
 
-def num(v):  # numbers stay numbers; '-', blanks and text become None
+def num(v):  # numbers stay numbers; '-', blanks and text become None (empty)
     return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
 
 # Open the workbook twice and return the 'Weights Budget' sheet from each copy:
@@ -70,6 +77,8 @@ def cell_problem(n, name, col, v):  # one cell's problem as text, or None if fin
 
 # Groups sub-items ('>") under the parent row above them
 # Returns groups
+# A note on rollups: a '>' does not automatically mean it is a roll-up; only of the total mass is a sum of its parts
+# In the db, the value of rolls_up_into is set to the parent row's position if the parent mass is a sum of its '>' rows' masses. Otherwise, it is None and the '>' rows are treated as separate additions.
 def mark_rollups(rows):  # rows are [pos, name, is_sub, rolls_up_into, length, top, mass, margin]
     groups, parent = {}, None
     for r in rows:
@@ -141,7 +150,9 @@ def load(rows):
     try:
         with psycopg.connect(**{k: os.environ[v] for k, v in ENV.items()}) as conn, conn.cursor() as cur:
             cur.execute(SCHEMA); cur.execute("DELETE FROM weight_budget")
-            cur.executemany("INSERT INTO weight_budget VALUES (%s,%s,%s,%s,%s,%s,%s,%s)", rows)
+            cur.executemany( "INSERT INTO weight_budget (position, name, rolls_up_into, length_in, top_plane_distance_in, mass_lb, margin_lb)"
+                "VALUES (%s,%s,%s,%s,%s,%s,%s)",
+                [r[:2] + r[3:] for r in rows])
             print("dry_mass_summary:", cur.execute("SELECT * FROM dry_mass_summary").fetchone())
     except psycopg.OperationalError as e: fail(f"can't connect to PostgreSQL - is the server running, and are the .env values right? Nothing was saved.\n{str(e).strip()}")
     except psycopg.Error as e: fail(f"database error, nothing was saved: {str(e).strip()}")
